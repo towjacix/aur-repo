@@ -12,11 +12,11 @@ on:
   workflow_dispatch: {}
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-repo
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 env:
   RELEASE_TAG: repository
@@ -24,6 +24,13 @@ env:
 
 jobs:
   build:
+    permissions:
+      contents: read
+    outputs:
+      has_new_builds: ${{ steps.build.outputs.has_new_builds }}
+      built: ${{ steps.build.outputs.built }}
+      skipped: ${{ steps.build.outputs.skipped }}
+      failed: ${{ steps.build.outputs.failed }}
     runs-on: ubuntu-latest
     container:
       image: cachyos/cachyos
@@ -64,6 +71,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Fix workspace ownership for build user
         run: chown -R builder:builder "$GITHUB_WORKSPACE"
@@ -128,9 +136,9 @@ jobs:
             fi
 
             echo "Building $dir with paru"
-            sudo -u builder bash -lc "cd '$GITHUB_WORKSPACE/$dir' && paru --noconfirm --skipreview --useask --removemake --nocheck -B '$GITHUB_WORKSPACE/$dir'" >/tmp/build-"$dir".log 2>&1 || true
-            
-            if ls "$dir"/*.pkg.tar.zst >/dev/null 2>&1; then
+            # shellcheck disable=SC2024 # The runner writes this log for the later tail command.
+            if sudo -u builder bash -lc "cd '$GITHUB_WORKSPACE/$dir' && paru --noconfirm --skipreview --useask --removemake --nocheck -B '$GITHUB_WORKSPACE/$dir'" >/tmp/build-"$dir".log 2>&1 \
+              && compgen -G "$dir/*.pkg.tar.zst" >/dev/null; then
               mv "$dir"/*.pkg.tar.zst output/
               BUILT+=("$dir")
               echo "Build OK: $dir"
@@ -139,45 +147,25 @@ jobs:
               tail -n 250 /tmp/build-"$dir".log || true
               FAILED+=("$dir")
 
-              echo "Triggering fallback mechanism for $dir..."
-              FALLBACK_SUCCESS=false
-
-              if [[ -d /tmp/repo-files ]]; then
-                for desc_file in /tmp/repo-files/*/desc; do
-                  [[ -f "$desc_file" ]] || continue
-
-                  base_pkg=$(awk '/^%BASE%/{getline; print; exit}' "$desc_file")
-                  pkg_name=$(awk '/^%NAME%/{getline; print; exit}' "$desc_file")
-                  check_name="${base_pkg:-$pkg_name}"
-
-                  if [[ "$check_name" == "$dir" ]]; then
-                    file_name=$(awk '/^%FILENAME%/{getline; print; exit}' "$desc_file")
-                    
-                    if [[ -n "$file_name" && -f "cache/$file_name" ]]; then
-                      echo "Restoring $file_name from previous release"
-                      cp "cache/$file_name" output/
-                      FALLBACK_SUCCESS=true
-                    fi
-                  fi
-                done
-              fi
-
-              if [[ "$FALLBACK_SUCCESS" == "false" ]]; then
-                echo "Fallback failed for $dir: no previous files found."
-              fi
             fi
             
             sudo -u builder rm -rf "$GITHUB_WORKSPACE/$dir/src" "$GITHUB_WORKSPACE/$dir/pkg"
             pacman -Sy --noconfirm >/dev/null 2>&1 || true
           done
 
-          echo "built=${BUILT[*]}" >> "$GITHUB_OUTPUT"
-          echo "skipped=${SKIPPED[*]}" >> "$GITHUB_OUTPUT"
-          echo "failed=${FAILED[*]}" >> "$GITHUB_OUTPUT"
+          {
+            echo "built=${BUILT[*]}"
+            echo "skipped=${SKIPPED[*]}"
+            echo "failed=${FAILED[*]}"
+          } >> "$GITHUB_OUTPUT"
 
           echo "Built: ${BUILT[*]:-none}"
           echo "Skipped: ${SKIPPED[*]:-none}"
           echo "Failed: ${FAILED[*]:-none}"
+          if (( ${#FAILED[@]} > 0 )); then
+            echo "::error::Build failed; leaving the existing repository unchanged."
+            exit 1
+          fi
 
           if [[ ${#BUILT[@]} -eq 0 && ${#FAILED[@]} -eq 0 ]]; then
             echo "has_new_builds=false" >> "$GITHUB_OUTPUT"
@@ -186,7 +174,7 @@ jobs:
             echo "has_new_builds=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Generate fresh pacman database
+      - name: Generate repository database
         if: steps.build.outputs.has_new_builds == 'true'
         run: |
           set -euo pipefail
@@ -194,54 +182,142 @@ jobs:
           shopt -s nullglob
           pkgs=( *.pkg.tar.zst )
           if (( ${#pkgs[@]} == 0 )); then
-            echo "No packages exist. Repository is empty."
-            exit 0
+            echo "::error::No packages exist. Repository is empty."
+            exit 1
           fi
-          echo "Generating clean database from active packages only."
           repo-add "${REPO_DB_NAME}.db.tar.gz" "${pkgs[@]}"
+          test -f "${REPO_DB_NAME}.files.tar.gz"
+          test -f "${REPO_DB_NAME}.db.tar.gz"
 
-      - name: Publish to GitHub Release
+      - name: Upload packages for publication
         if: steps.build.outputs.has_new_builds == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: repository-packages
+          path: |
+            output/*.pkg.tar.zst
+            output/*.db.tar.gz
+            output/*.files.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main' && needs.build.outputs.has_new_builds == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    container:
+      image: cachyos/cachyos
+    steps:
+      - name: Install publication dependencies
+        run: pacman -Syu --noconfirm --needed gnupg github-cli
+
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          name: repository-packages
+          path: output
+
+      - name: Sign packages and databases
         env:
-          GH_TOKEN: ${{ github.token }}
+          SIGNING_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          SIGNING_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
-          REPO="${{ github.repository }}"
-          TAG="${{ env.RELEASE_TAG }}"
+          if [[ -z "$SIGNING_KEY" ]]; then
+            echo "::error::GPG_PRIVATE_KEY is required to publish signed packages."
+            exit 1
+          fi
+          export GNUPGHOME
+          GNUPGHOME=$(mktemp -d)
+          chmod 700 "$GNUPGHOME"
+          trap 'rm -rf "$GNUPGHOME"' EXIT
+          printf '%s' "$SIGNING_PASSPHRASE" > "$GNUPGHOME/passphrase"
+          chmod 600 "$GNUPGHOME/passphrase"
+          printf 'batch\npinentry-mode loopback\npassphrase-file %s/passphrase\n' "$GNUPGHOME" > "$GNUPGHOME/gpg.conf"
+          printf '%s\n' "$SIGNING_KEY" | gpg --import
+          unset SIGNING_KEY SIGNING_PASSPHRASE
 
           shopt -s nullglob
-          if [[ -z "$(ls -A output 2>/dev/null)" ]]; then
-             echo "Output is empty. Nothing to publish."
-             exit 0
+          pkgs=( output/*.pkg.tar.zst )
+          if (( ${#pkgs[@]} == 0 )); then
+            echo "::error::No packages were supplied for publication."
+            exit 1
           fi
+          for package in "${pkgs[@]}"; do
+            gpg --detach-sign --output "$package.sig" "$package"
+          done
 
-          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            echo "Cleaning up all old assets to remove deleted packages."
-            gh release view "$TAG" --repo "$REPO" --json assets -q '.assets[].name' \
-              | while read -r name; do
-                  [[ -n "$name" ]] || continue
-                  gh release delete-asset "$TAG" "$name" --repo "$REPO" -y || true
-                done
-          else
-            echo "Creating release $TAG."
+          cd output
+          for db in "${REPO_DB_NAME}.files.tar.gz" "${REPO_DB_NAME}.db.tar.gz"; do
+            test -f "$db"
+            gpg --detach-sign --output "$db.sig" "$db"
+            ln -sfn "$db" "${db%.tar.gz}"
+            cp -L "$db.sig" "${db%.tar.gz}.sig"
+          done
+          cd ..
+
+      - name: Publish signed repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILT_DIRS: ${{ needs.build.outputs.built }}
+          SKIPPED_DIRS: ${{ needs.build.outputs.skipped }}
+          FAILED_DIRS: ${{ needs.build.outputs.failed }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          pkgs=( output/*.pkg.tar.zst )
+          TAG="$RELEASE_TAG"
+          existing=$(gh release list --repo "$REPO" --limit 1000 --json tagName \
+            --jq '.[].tagName')
+          if ! grep -Fxq "$TAG" <<< "$existing"; then
             gh release create "$TAG" --repo "$REPO" \
               --title "Arch Package Repository" \
               --notes "Auto-built pacman repository."
           fi
 
-          echo "Uploading current assets."
-          gh release upload "$TAG" output/* --repo "$REPO" --clobber
+          # Package filenames are immutable: never replace a published archive.
+          assets=$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')
+          mkdir -p /tmp/published-packages
+          for package in "${pkgs[@]}"; do
+            name="${package##*/}"
+            if grep -Fxq "$name" <<< "$assets"; then
+              gh release download "$TAG" --repo "$REPO" --pattern "$name" \
+                --dir /tmp/published-packages
+              if ! cmp -s "$package" "/tmp/published-packages/$name"; then
+                echo "::error::Published package $name has different contents."
+                exit 1
+              fi
+            else
+              gh release upload "$TAG" "$package" --repo "$REPO"
+            fi
+          done
+          for package in "${pkgs[@]}"; do
+            gh release upload "$TAG" "$package.sig" --repo "$REPO" --clobber
+          done
+
+          # Release asset replacement is not atomic. Retain every old package,
+          # and publish the primary database after its signature and all packages.
+          for db in "${REPO_DB_NAME}.files.tar.gz.sig" "${REPO_DB_NAME}.files.sig" \
+                    "${REPO_DB_NAME}.files.tar.gz" "${REPO_DB_NAME}.files" \
+                    "${REPO_DB_NAME}.db.tar.gz.sig" "${REPO_DB_NAME}.db.sig" \
+                    "${REPO_DB_NAME}.db.tar.gz" "${REPO_DB_NAME}.db"; do
+            test -f "output/$db"
+            gh release upload "$TAG" "output/$db" --repo "$REPO" --clobber
+          done
 
           FORMATTED_BUILT=""
-          for p in ${{ steps.build.outputs.built }}; do FORMATTED_BUILT+=$'\n'"- 🟢 $p"; done
+          for p in $BUILT_DIRS; do FORMATTED_BUILT+=$'\n'"- 🟢 $p"; done
           [[ -z "$FORMATTED_BUILT" ]] && FORMATTED_BUILT=$'\n'"- None"
 
           FORMATTED_SKIPPED=""
-          for p in ${{ steps.build.outputs.skipped }}; do FORMATTED_SKIPPED+=$'\n'"- 🟡 $p"; done
+          for p in $SKIPPED_DIRS; do FORMATTED_SKIPPED+=$'\n'"- 🟡 $p"; done
           [[ -z "$FORMATTED_SKIPPED" ]] && FORMATTED_SKIPPED=$'\n'"- None"
 
           FORMATTED_FAILED=""
-          for p in ${{ steps.build.outputs.failed }}; do FORMATTED_FAILED+=$'\n'"- 🔴 $p (Restored via Fallback)"; done
+          for p in $FAILED_DIRS; do FORMATTED_FAILED+=$'\n'"- 🔴 $p (Restored via Fallback)"; done
           [[ -z "$FORMATTED_FAILED" ]] && FORMATTED_FAILED=$'\n'"- None"
 
           RELEASE_NOTES=$(cat <<EOF
