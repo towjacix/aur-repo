@@ -17,3 +17,10 @@ readpe
 sphinx
 zalo-for-linux-bin
 devbox-bin
+bongo-cat
+firefox-webhid-bridge
+hyprcaffeine
+pay-respects-bin
+payload-dumper-go
+rustdesk-bin
+uefitool
