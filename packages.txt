@@ -17,7 +17,7 @@ readpe
 sphinx
 zalo-for-linux-bin
 devbox-bin
-bongo-cat
+local:bongo-cat
 firefox-webhid-bridge
 hyprcaffeine
 pay-respects-bin

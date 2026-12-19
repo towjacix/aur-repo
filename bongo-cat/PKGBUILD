@@ -2,7 +2,7 @@
 
 pkgname=bongo-cat
 pkgver=1.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc="跨平台互动桌宠 BongoCat，为桌面增添乐趣！"
 arch=('x86_64' 'aarch64')
 url="https://github.com/ayangweb/BongoCat"
@@ -12,7 +12,7 @@ conflicts=("bongo-cat")
 depends=("webkit2gtk-4.1")
 optdepends=()
 source=(
-  "LICENSE::https://raw.githubusercontent.com/ayangweb/BongoCat/refs/heads/master/LICENSE"
+  "LICENSE::https://raw.githubusercontent.com/ayangweb/BongoCat/v${pkgver}/LICENSE"
 )
 source_x86_64=(
   "${pkgname%-bin}-${pkgver}_amd64.deb::${url}/releases/download/v${pkgver}/BongoCat_${pkgver}_amd64.deb"
