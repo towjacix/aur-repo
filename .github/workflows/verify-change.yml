@@ -34,7 +34,8 @@ jobs:
           log_file=$(mktemp)
           trap 'rm -f "$changed_file" "$log_file"' EXIT
           if [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]]; then
-            git ls-tree -r --name-only -z "$HEAD_SHA" > "$changed_file"
+            BASE_SHA=$(git merge-base "$HEAD_SHA" origin/main)
+            git diff --name-only -z --no-renames "$BASE_SHA" "$HEAD_SHA" -- > "$changed_file"
           else
             git diff --name-only -z --no-renames "$BASE_SHA" "$HEAD_SHA" -- > "$changed_file"
           fi
