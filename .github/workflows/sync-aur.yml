@@ -36,63 +36,64 @@ jobs:
       - name: Sync packages and prune removed
         id: sync
         run: |
-          set -uo pipefail
-          mkdir -p /tmp/aur-clone
+          set -euo pipefail
+          stage=$(mktemp -d)
+          trap 'rm -rf "$stage"' EXIT
+          declare -A wanted=()
           SYNCED=()
-          FAILED=()
           REMOVED=()
 
-          mapfile -t VALID_PKGS < <(sed 's/#.*//' packages.txt | awk '{print $1}' | grep -v '^$' | sed 's/^local://')
-
-          for dir in */ ; do
-            [[ -e "$dir" ]] || continue
-            dir="${dir%/}"
-            case "$dir" in
-              .github) continue ;;
-            esac
-            if ! printf '%s\n' "${VALID_PKGS[@]}" | grep -q -x "$dir"; then
-              echo "Removing obsolete package directory: $dir"
-              rm -rf "$dir"
-              REMOVED+=("$dir")
-            fi
-          done
-
           while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
-            pkg_entry="$(echo "$raw_line" | sed 's/#.*//' | xargs)"
-            [[ -z "$pkg_entry" ]] && continue
-
-            if [[ "$pkg_entry" == local:* ]]; then
-              pkg="${pkg_entry#local:}"
-              echo "Skipping sync for local package: $pkg"
+            entry="${raw_line%%#*}"
+            entry="$(xargs <<< "$entry")"
+            [[ -z "$entry" ]] && continue
+            pkg="${entry#local:}"
+            if [[ ! "$pkg" =~ ^[a-zA-Z0-9@._+-]+$ || "$pkg" == .* ]]; then
+              echo "::error::Invalid package name: $pkg"
+              exit 1
+            fi
+            if [[ -v "wanted[$pkg]" ]]; then
+              echo "::error::Duplicate package: $pkg"
+              exit 1
+            fi
+            wanted["$pkg"]=1
+            if [[ "$entry" == local:* ]]; then
+              test -f "$pkg/PKGBUILD" || {
+                echo "::error::Local package $pkg has no PKGBUILD."
+                exit 1
+              }
               continue
             fi
-
-            pkg="$pkg_entry"
-            echo "Cloning $pkg from AUR"
-            rm -rf "/tmp/aur-clone/$pkg"
-
-            if ! git clone --depth=1 "https://aur.archlinux.org/${pkg}.git" "/tmp/aur-clone/$pkg" >/tmp/clone.log 2>&1; then
-              echo "::warning::Clone failed for $pkg"
-              cat /tmp/clone.log
-              FAILED+=("$pkg")
-              continue
-            fi
-
-            echo "Syncing files for $pkg"
-            mkdir -p "$pkg"
-            find "$pkg" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
-            rsync -a --exclude='.git' "/tmp/aur-clone/$pkg/" "$pkg/"
-
+            git clone --depth=1 "https://aur.archlinux.org/${pkg}.git" "$stage/$pkg"
+            test -f "$stage/$pkg/PKGBUILD" || {
+              echo "::error::AUR package $pkg has no PKGBUILD."
+              exit 1
+            }
             SYNCED+=("$pkg")
           done < packages.txt
 
+          if (( ${#wanted[@]} == 0 )); then
+            echo "::error::Refusing to prune an empty package list."
+            exit 1
+          fi
+          for pkg in "${SYNCED[@]}"; do
+            mkdir -p "$pkg"
+            rsync -a --delete --exclude='.git' "$stage/$pkg/" "$pkg/"
+          done
+          for dir in */; do
+            [[ -d "$dir" ]] || continue
+            dir="${dir%/}"
+            [[ -f "$dir/PKGBUILD" ]] || continue
+            if [[ ! -v "wanted[$dir]" ]]; then
+              rm -rf -- "$dir"
+              REMOVED+=("$dir")
+            fi
+          done
           echo "synced=${SYNCED[*]}" >> "$GITHUB_OUTPUT"
-          echo "failed=${FAILED[*]}" >> "$GITHUB_OUTPUT"
+          echo "failed=" >> "$GITHUB_OUTPUT"
           echo "removed=${REMOVED[*]}" >> "$GITHUB_OUTPUT"
-
           echo "### Sync summary" >> "$GITHUB_STEP_SUMMARY"
           echo "- Synced: ${SYNCED[*]:-none}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Failed: ${FAILED[*]:-none}" >> "$GITHUB_STEP_SUMMARY"
           echo "- Removed: ${REMOVED[*]:-none}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Create or update aggregated pull request
